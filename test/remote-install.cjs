@@ -19,7 +19,11 @@ function fixture(options = {}) {
         readFileSync(file) {
             if (file.endsWith('remora-remoteinstall-settings.json')) { if (files.has(file)) return files.get(file); if (options.settings) return JSON.stringify(options.settings); throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); }
             if (file.endsWith('lifecycle.ps1')) return fs.readFileSync(file, 'utf8');
-            if (file.includes('remora-ri-operations')) { if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); return files.get(file); }
+            if (file.includes('remora-ri-operations')) {
+                if (options.operationReadError) throw Object.assign(new Error('Read unavailable'), { code: 'EACCES' });
+                if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' });
+                return files.get(file);
+            }
             reads++; if (!metadata) throw new Error('Not configured'); return JSON.stringify(metadata);
         },
         writeFileSync(file, content, writeOptions) {
@@ -29,6 +33,7 @@ function fixture(options = {}) {
             if (writeOptions.flag === 'wx' && files.has(file)) throw new Error('Exists'); files.set(file, content);
         },
         readdirSync(directory) { return [...files.keys()].filter(file => path.dirname(file) === directory).map(file => path.basename(file)); },
+        lstatSync(file) { if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); return {}; },
         mkdirSync() {}, createWriteStream() { return new EventEmitter(); },
         mkdtempSync(prefix) { return prefix + 'fixture'; }, chmodSync() {},
         rmSync(file) { if (options.scratchCleanupFailure) throw new Error('private cleanup failure'); scratchRemoved.push(file); },
@@ -74,10 +79,10 @@ function fixture(options = {}) {
             GetAllType(_type, cb) { cb(options.scanError ? new Error('Scan unavailable') : null, options.nodes ?? []); },
         },
         webserver: {
-            meshes: { [groupId]: { name: 'Fixture group', mtype: 2 }, 'mesh//hidden': { name: 'Hidden fixture group' } },
+            meshes: { [groupId]: { name: 'Fixture group', mtype: 2 }, 'mesh//hidden': { name: 'Hidden fixture group' }, 'mesh//admitted-other': { name: 'Other fixture group', mtype: 2 } },
             wsagents: options.connected || {},
             GetNodeWithRights(_domain, _user, id, cb) { const node = (options.nodes || []).find(node => node._id === id); cb(node, options.nodeRights ?? 32768, options.nodeVisible !== false); },
-            GetMeshRights(_user, id) { return id === groupId ? (options.rights ?? 1) : 0; },
+            GetMeshRights(_user, id) { return id === groupId ? (options.rights ?? 1) : id === 'mesh//admitted-other' ? (options.otherRights ?? 0) : 0; },
             agentCertificateHashHex: 'aabbcc', getWebServerName: () => 'example.invalid',
         },
         config: { domains: { '': { id: '' } } }, args: { port: 443 },
@@ -326,6 +331,64 @@ test('concurrent runs cannot share a target and completion is replayed for the s
     assert.equal((await f.request({ operationId })).ok, true);
     assert.equal(f.spawns.length, 1);
     assert.equal((await f.request({ operationId, mode: 'remove', confirmedHost: 'host.example.invalid' })).error, 'invalid_input');
+});
+
+test('preflight distinguishes missing operator grant from unavailable group access', async () => {
+    const request = { pluginaction: 'remoteInstall.preflight' };
+    assert.equal((await fixture({ flags: {} }).request(request)).error, 'install_permission_unconfirmed');
+    assert.equal((await fixture({ rights: 0 }).request(request)).error, 'group_permission_unconfirmed');
+});
+
+test('preflight permits a new group after terminal operations without disclosing their history', async () => {
+    const options = { hold: true, otherRights: 1 }, f = fixture(options);
+    const preflight = command => f.request({ pluginaction: 'remoteInstall.preflight', ...command });
+    const other = { groupId: 'mesh//admitted-other' };
+    const first = f.request();
+    assert.equal((await preflight()).error, 'operation_in_progress');
+    assert.equal((await preflight(other)).error, 'target_busy_or_unknown');
+    f.spawns[0].child.release('installer_completed');
+    assert.equal((await first).result, 'ok');
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.status', ...other })).error, 'permission_denied');
+    const before = [...f.files];
+    const ready = await preflight(other);
+    assert.deepEqual(ready, {
+        action: 'plugin', plugin: 'remoraTerminalBridge', pluginaction: 'remoteInstall.preflight',
+        responseid: 'fixture', tag: 'fixture', result: 'ok', preflightVersion: 1, resolvedHost: 'host.example.invalid', existing: false,
+    });
+    assert.deepEqual([...f.files], before);
+    assert.equal(f.spawns.length, 1);
+    const second = f.request(other);
+    f.spawns[1].child.release('outcome_unknown');
+    assert.equal((await second).error, 'outcome_unknown');
+    assert.equal((await preflight(other)).error, 'outcome_unknown');
+    assert.equal((await preflight()).error, 'target_busy_or_unknown');
+    options.otherRights = 0;
+    assert.equal((await preflight(other)).error, 'group_permission_unconfirmed');
+    assert.equal((await f.request(other)).error, 'permission_denied');
+    assert.equal(f.spawns.length, 2);
+});
+
+test('preflight distinguishes missing history from corruption, ambiguous history and unreadable storage', async () => {
+    const directory = path.join(path.parse(process.cwd()).root, 'fictional-fixture', 'remora-ri-operations');
+    const operationFile = host => path.join(directory, require('node:crypto').createHash('sha256').update(host).digest('hex') + '.json');
+    const canonical = operationFile('host.example.invalid'), alias = operationFile('host');
+    const saved = state => JSON.stringify({ state, operationId: 'e'.repeat(32), actor, groupId, mode: 'remove', outcome: state === 'completed' ? 'removed' : null });
+    for (const [options, error] of [
+        [{}, undefined],
+        [{ files: [[canonical, '{ broken']] }, 'operation_status_unavailable'],
+        [{ files: [[canonical, saved('invalid')]] }, 'operation_status_unavailable'],
+        [{ files: [[canonical, saved('completed')], [alias, saved('unknown')]] }, 'operation_status_unavailable'],
+        [{ files: [[canonical + '.lock', 'fixture']] }, 'target_busy_or_unknown'],
+        [{ operationReadError: true }, 'operation_status_unavailable'],
+        [{ scanError: true }, 'dup_check_failed'],
+    ]) {
+        const f = fixture(options);
+        const result = await f.request({ pluginaction: 'remoteInstall.preflight' });
+        assert.equal(result.error, error);
+        assert.equal(result.result, error ? 'error' : 'ok');
+        assert.equal(f.spawns.length, 0);
+        assert.equal(f.installers.length, 0);
+    }
 });
 
 test('unrecognized or absent remote markers mean unknown, never ordinary installation failure', async () => {

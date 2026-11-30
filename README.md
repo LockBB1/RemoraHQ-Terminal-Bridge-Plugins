@@ -14,7 +14,7 @@ family.
 | Source repo folder | `RemoraHQ-Terminal-Bridge-Plugins` |
 | Deploy folder under Mesh | `meshcentral/plugins/remoraTerminalBridge` |
 
-## Terminal contract (Bridge 0.17.1)
+## Terminal contract (Bridge 0.18.0)
 
 The `open` action accepts `nodeId`, `shell` (`cmd`, `powershell`, `bash`,
 `zsh`) and the optional `context: "user"`. It returns a session identifier,
@@ -34,7 +34,7 @@ agent behavior are separate and unchanged; this does not close that route.
 Deployments need matching plugin and SPA versions. The `.setup` snapshot is not
 updated by edits to this checkout.
 
-## Remote Install 0.17.1
+## Remote Install 0.18.0
 
 Цели — Windows x64 с Windows PowerShell 5.1 и WinRM. Сервер — Windows
 (сохранённый DPAPI LocalMachine/Negotiate путь) либо Debian (Ruby WinRM,
@@ -205,6 +205,18 @@ timeout, потерянный маркер и сбой после начала d
 маркера исход остаётся `unknown`; завершённый процесс сам по себе не заменяет
 подтверждение lifecycle. Поле отсутствует в старых сохранённых записях.
 
+`remoteInstall.preflight {host, groupId}` проверяет допуск до подтверждения в
+Desktop. Успешный ответ содержит `preflightVersion: 1`, `resolvedHost` и `existing`.
+Сервер проверяет `canRemoteInstall`, актуальные права на выбранную группу и
+состояние записей и блокировок для цели. Завершённая операция допускает новый
+запуск в доступной группе. Незавершённая операция в другой группе или lock без
+подтверждённого состояния возвращает `target_busy_or_unknown`. Запрос выполняется
+без WinRM, журналов операций в ответе и записей на диск. `run` заново проверяет
+права и захватывает блокировки перед запуском. Старые клиенты по-прежнему могут
+использовать `reachability`, `status` и `run`. Если проверку персональной привилегии или группы подтвердить нельзя,
+`preflight` возвращает соответственно `install_permission_unconfirmed` или
+`group_permission_unconfirmed`, без раскрытия данных других групп.
+
 `remoteInstall.status {host, groupId}` — read-only статус последнего intent:
 `running`, `completed`, `failed`, `unknown`, `outcome`, `mode`, `operationId`, optional `cleanup`.
 После потери связи обновите статус; неизвестный результат
@@ -220,7 +232,7 @@ timeout, потерянный маркер и сбой после начала d
 периода хранения intent; автоматической ротации/очистки здесь нет.
 
 Rate limits: 20 run/минуту на actor, не более четырёх active run на процесс,
-отдельный бюджет reachability/status;
+отдельные бюджеты reachability/status и preflight;
 счётчики локальны процессу. Lock/receipt на цели остаётся последней границей
 конкуренции между серверами. Аудит содержит действие, actor, target/group,
 operationId и безопасный outcome, без raw WinRM/DPAPI/Kerberos ошибок.

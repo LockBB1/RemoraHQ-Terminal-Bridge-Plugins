@@ -187,7 +187,7 @@ var fs = require('fs');
 var path = require('path');
 
 var PLUGIN_SHORT_NAME = 'remoraTerminalBridge';
-var PLUGIN_VERSION = '0.17.1';
+var PLUGIN_VERSION = '0.18.0';
 var ALLOWED_SHELLS = ['cmd', 'powershell', 'bash', 'zsh'];
 // Only native User terminal contexts are issued by this plugin.
 var REMORA_PERMISSIONS_DOC_ID = 'remoraPermissions';
@@ -240,6 +240,7 @@ var riRunTimes = Object.create(null);
 // it cannot starve the real push budget, but still throttled (RC-15.N).
 var RI_REACH_MAX = 30;
 var riReachTimes = Object.create(null);
+var riPreflightTimes = Object.create(null);
 
 // Native logged-in user protocols; no agent/service-context terminal mapping.
 var PROTOCOL_MAP = { 'cmd|user': 8, 'powershell|user': 9, 'bash|user': 8, 'zsh|user': 8 };
@@ -1005,9 +1006,9 @@ module.exports.remoraTerminalBridge = function (parent) {
     }
 
     var riActive = Object.create(null);
-    function riOperationPath(host) {
+    function riOperationPath(host, createDirectory) {
         var directory = path.join(obj.meshServer.datapath, 'remora-ri-operations');
-        fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+        if (createDirectory) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         return path.join(directory, crypto.createHash('sha256').update(host.toLowerCase().replace(/\.$/, '')).digest('hex') + '.json');
     }
     function riWriteOperation(file, record) {
@@ -1018,10 +1019,80 @@ module.exports.remoraTerminalBridge = function (parent) {
         } finally { try { fs.unlinkSync(temporary); } catch (_) { /* renamed */ } }
     }
 
-    function riOperationFiles(host) {
-        var files = [riOperationPath(host)];
+    function riOperationFiles(host, createDirectory) {
+        var files = [riOperationPath(host, createDirectory)];
         if (!/^[\d.]+$/.test(host) && host.indexOf('.') >= 0) files.push(riOperationPath(host.split('.')[0]));
         return files;
+    }
+
+    function riReadOperation(file) {
+        var record;
+        try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
+        catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+        if (!record || ['running', 'unknown', 'completed', 'failed'].indexOf(record.state) < 0 ||
+            typeof record.groupId !== 'string' || !RI_GROUP_RE.test(record.groupId) ||
+            typeof record.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(record.operationId) ||
+            ['install', 'reinstall', 'remove'].indexOf(record.mode) < 0 ||
+            (record.state === 'completed' && record.outcome !== 'installer_completed' && record.outcome !== 'removed') ||
+            (record.state === 'failed' && (typeof record.outcome !== 'string' || !/^[a-z_]+$/.test(record.outcome)))) throw new Error('invalid_operation_status');
+        return record;
+    }
+
+    function riLegacyTargetUnresolved(host) {
+        if (host.indexOf('.') >= 0 || /^\d+$/.test(host) || riReadSettings().defaultDomain) return false;
+        var directory = path.dirname(riOperationPath(host)), entries;
+        try { entries = fs.readdirSync(directory); }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+        return entries.some(function (entry) {
+            if (!/^[a-f0-9]{64}\.json$/.test(entry)) return false;
+            var record = riReadOperation(path.join(directory, entry));
+            return record && !record.host && (record.state === 'running' || record.state === 'unknown');
+        });
+    }
+
+    function riOperationLockExists(file) {
+        try { fs.lstatSync(file + '.lock'); return true; }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    }
+
+    function handleRiPreflight(command, dbGet, session) {
+        var user = dbGet && dbGet.user;
+        if (!user || typeof user._id !== 'string' || !user._id) return replyError(session, command, 'auth_required');
+        hasRemoteInstallPermission(user, function (allowed) {
+            var groupId = command.groupId, host;
+            if (!allowed) return replyError(session, command, 'install_permission_unconfirmed');
+            if (typeof groupId !== 'string' || !RI_GROUP_RE.test(groupId)) return replyError(session, command, 'invalid_group');
+            if (!hasGroupInstallRight(user, groupId)) return replyError(session, command, 'group_permission_unconfirmed');
+            if (!riRateLimitOk(user._id, riPreflightTimes, 90)) return replyError(session, command, 'rate_limited');
+            try { host = riResolveHost(command.host); } catch (error) { return replyError(session, command, error.message === 'invalid_host' ? 'invalid_host' : 'settings_unavailable'); }
+            if (process.platform !== 'win32' && process.platform !== 'linux') return replyError(session, command, 'unsupported_platform');
+            if (process.platform === 'linux' && (!host.includes('.') || /^[\d.]+$/.test(host))) return replyError(session, command, 'kerberos_fqdn_required');
+            var meta = riReadCredMeta();
+            if (!meta || !meta.blob || !RI_BLOB_RE.test(meta.blob) || !RI_USERNAME_RE.test(meta.username || '')) return replyError(session, command, 'not_configured');
+
+            // Advisory only. Run repeats authorization and acquires the target locks before recording intent.
+            try {
+                if (riLegacyTargetUnresolved(host)) return replyError(session, command, 'legacy_target_unresolved');
+                var files = riOperationFiles(host), candidates = [], locked = false;
+                files.forEach(function (file) {
+                    var record = riReadOperation(file);
+                    if (record) candidates.push({ file: file, record: record });
+                    if (riOperationLockExists(file)) locked = true;
+                });
+                var unresolved = candidates.find(function (candidate) { return candidate.record.state === 'running' || candidate.record.state === 'unknown'; });
+                if (unresolved) {
+                    if (candidates.length > 1) return replyError(session, command, 'operation_status_unavailable');
+                    if (unresolved.record.groupId !== groupId) return replyError(session, command, 'target_busy_or_unknown');
+                    return replyError(session, command, unresolved.record.state === 'running' && riActive[unresolved.file] ? 'operation_in_progress' : 'outcome_unknown');
+                }
+                if (locked) return replyError(session, command, 'target_busy_or_unknown');
+            } catch (_) { return replyError(session, command, 'operation_status_unavailable'); }
+
+            riFindExistingNode(user, host, function (err, match) {
+                if (err) return replyError(session, command, 'dup_check_failed');
+                reply(session, command, { preflightVersion: 1, resolvedHost: host, existing: !!match });
+            });
+        });
     }
 
     function handleRiOperationStatus(command, dbGet, session) {
@@ -1034,7 +1105,7 @@ module.exports.remoraTerminalBridge = function (parent) {
             if (!riRateLimitOk(user._id, riReachTimes, 90)) return replyError(session, command, 'rate_limited');
             try {
                 var files = riOperationFiles(host), candidates = [];
-                files.forEach(function (file) { try { candidates.push({ file: file, record: JSON.parse(fs.readFileSync(file, 'utf8')) }); } catch (error) { if (error.code !== 'ENOENT') throw error; } });
+                files.forEach(function (file) { var record = riReadOperation(file); if (record) candidates.push({ file: file, record: record }); });
                 if (candidates.length > 1 && candidates.some(function (candidate) { return candidate.record.state === 'unknown' || candidate.record.state === 'running'; })) throw new Error('ambiguous_status');
                 if (!candidates.length) throw new Error('missing_status');
                 var file = candidates[0].file, record = candidates[0].record;
@@ -1104,28 +1175,18 @@ module.exports.remoraTerminalBridge = function (parent) {
                 settingsLock = riSettingsPath() + '.lock';
                 fs.writeFileSync(settingsLock, '', { flag: 'wx', mode: 0o600 }); settingsLocked = true;
                 if (riResolveHost(command.host) !== host) throw new Error('target_changed');
-                if (host.indexOf('.') < 0 && !/^\d+$/.test(host) && !riReadSettings().defaultDomain) {
-                    var directory = path.dirname(riOperationPath(host));
-                    var legacyUnresolved = fs.readdirSync(directory).some(function (entry) {
-                        if (!/^[a-f0-9]{64}\.json$/.test(entry)) return false;
-                        var saved = JSON.parse(fs.readFileSync(path.join(directory, entry), 'utf8'));
-                        return !saved.host && (saved.state === 'running' || saved.state === 'unknown');
-                    });
-                    if (legacyUnresolved) return replyError(session, command, 'legacy_target_unresolved');
-                }
-                var operationFiles = riOperationFiles(host);
+                if (riLegacyTargetUnresolved(host)) return replyError(session, command, 'legacy_target_unresolved');
+                var operationFiles = riOperationFiles(host, true);
                 operationFile = operationFiles[0];
                 // The short-name sidecar also covers unresolved records created before DNS settings.
                 operationFiles.forEach(function (file) {
                     fs.writeFileSync(file + '.lock', operationId, { flag: 'wx', mode: 0o600 }); lockFiles.push(file + '.lock');
                     if (file === operationFile) return;
-                    try {
-                        var legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
-                        if (legacy.state === 'running' || legacy.state === 'unknown') throw new Error('legacy_unknown');
-                    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+                    var legacy = riReadOperation(file);
+                    if (legacy && (legacy.state === 'running' || legacy.state === 'unknown')) throw new Error('legacy_unknown');
                 });
-                try {
-                    var previous = JSON.parse(fs.readFileSync(operationFile, 'utf8'));
+                var previous = riReadOperation(operationFile);
+                if (previous) {
                     if (previous.state === 'running' || previous.state === 'unknown') throw new Error('unresolved_operation');
                     if (previous.operationId === operationId) {
                         lockFiles.forEach(function (file) { fs.unlinkSync(file); }); lockFiles = [];
@@ -1133,7 +1194,7 @@ module.exports.remoraTerminalBridge = function (parent) {
                         if (previous.state === 'failed') return replyError(session, command, previous.outcome);
                         return reply(session, command, { ok: true, host: host, group: groupId, operationId: operationId, mode: mode, outcome: previous.outcome, cleanup: previous.cleanup });
                     }
-                } catch (e) { if (e.code !== 'ENOENT') throw e; }
+                }
                 record = { host: host, operationId: operationId, actor: actor, groupId: groupId, mode: mode, state: 'running', outcome: null };
                 if (selection) record.recordSelection = selection;
                 riWriteOperation(operationFile, record);
@@ -1276,6 +1337,7 @@ module.exports.remoraTerminalBridge = function (parent) {
         if (action === 'remoteInstall.setAccount') return handleRiSetAccount(command, dbGet, session);
         if (action === 'remoteInstall.testAccount') return handleRiTestAccount(command, dbGet, session);
         if (action === 'remoteInstall.reachability') return handleRiReachability(command, dbGet, session);
+        if (action === 'remoteInstall.preflight') return handleRiPreflight(command, dbGet, session);
         if (action === 'remoteInstall.diagnostic') return handleRiDiagnostic(command, dbGet, session);
         if (action === 'remoteInstall.run') return handleRiRun(command, dbGet, session);
         if (action === 'remoteInstall.status') return handleRiOperationStatus(command, dbGet, session);
