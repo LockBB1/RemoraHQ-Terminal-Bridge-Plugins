@@ -10,7 +10,7 @@ const actor = 'user//fixture', groupId = 'mesh//QUJD';
 
 // All external effects stay in memory; no subprocess, filesystem write, DB or network is used.
 function fixture(options = {}) {
-    const audits = [], spawns = [], installers = [], removed = [], files = new Map(options.files || []), scratchRemoved = [], killed = [];
+    const audits = [], spawns = [], installers = [], removed = [], files = options.sharedFiles || new Map(options.files || []), scratchRemoved = [], killed = [];
     const secret = Buffer.from('synthetic password');
     let reads = 0;
     const user = { _id: actor, siteadmin: 0, domain: '' };
@@ -174,7 +174,7 @@ for (const [label, options, command, error] of [
     ['missing credential', { metadata: null }, {}, 'not_configured'],
     ['invalid sealed credential', { metadata: { blob: 'bad;blob', username: 'EXAMPLE\\fixture' } }, {}, 'not_configured'],
     ['failed duplicate scan', { scanError: true }, {}, 'dup_check_failed'],
-    ['existing hidden agent', { nodes: [{ type: 'node', name: 'host', meshid: 'mesh//hidden' }] }, {}, 'agent_exists'],
+    ['existing visible agent', { nodes: [{ type: 'node', name: 'host', meshid: groupId }] }, {}, 'agent_exists'],
 ]) {
     test('direct run refuses ' + label + ' before any push', async () => {
         const f = fixture(options); const result = await f.request(command);
@@ -339,45 +339,119 @@ test('preflight distinguishes missing operator grant from unavailable group acce
     assert.equal((await fixture({ rights: 0 }).request(request)).error, 'group_permission_unconfirmed');
 });
 
-test('preflight permits a new group after terminal operations without disclosing their history', async () => {
-    const options = { hold: true, otherRights: 1 }, f = fixture(options);
-    const preflight = command => f.request({ pluginaction: 'remoteInstall.preflight', ...command });
-    const other = { groupId: 'mesh//admitted-other' };
-    const first = f.request();
-    assert.equal((await preflight()).error, 'operation_in_progress');
-    assert.equal((await preflight(other)).error, 'target_busy_or_unknown');
-    f.spawns[0].child.release('installer_completed');
-    assert.equal((await first).result, 'ok');
-    assert.equal((await f.request({ pluginaction: 'remoteInstall.status', ...other })).error, 'permission_denied');
-    const before = [...f.files];
-    const ready = await preflight(other);
-    assert.deepEqual(ready, {
-        action: 'plugin', plugin: 'remoraTerminalBridge', pluginaction: 'remoteInstall.preflight',
-        responseid: 'fixture', tag: 'fixture', result: 'ok', preflightVersion: 1, resolvedHost: 'host.example.invalid', existing: false,
+for (const action of ['status', 'reachability', 'run', 'diagnostic']) {
+    test(action + ' reports operator and group authorization failures with the legacy error code', async () => {
+        const command = { pluginaction: 'remoteInstall.' + action };
+        for (const [options, permissionReason] of [
+            [{ flags: {} }, 'install_permission_unconfirmed'],
+            [{ policyError: true }, 'install_permission_unconfirmed'],
+            [{ rights: 0 }, 'group_permission_unconfirmed'],
+        ]) {
+            const f = fixture(options);
+            const reply = await f.request(command);
+            assert.equal(reply.error, 'permission_denied');
+            assert.equal(reply.permissionReason, permissionReason);
+            assert.equal(f.reads(), 0);
+            assert.equal(f.spawns.length, 0);
+            assert.equal(f.files.size, 0);
+        }
     });
-    assert.deepEqual([...f.files], before);
-    assert.equal(f.spawns.length, 1);
-    const second = f.request(other);
-    f.spawns[1].child.release('outcome_unknown');
+}
+
+test('a different group sees no operation history and can reinstall only after the previous run settles', async (t) => {
+    const original = fixture({ hold: true });
+    const destination = fixture({ hold: true, rights: 0, otherRights: 1, sharedFiles: original.files });
+    t.after(() => {
+        for (const { child } of [...original.spawns, ...destination.spawns]) child.release('outcome_unknown');
+    });
+    const other = { groupId: 'mesh//admitted-other' };
+    const status = (f, command) => f.request({ pluginaction: 'remoteInstall.status', ...command });
+    const preflight = (f, command) => f.request({ pluginaction: 'remoteInstall.preflight', ...command });
+    const reinstall = { ...other, mode: 'reinstall', confirmedHost: 'host.example.invalid' };
+    const absent = await status(destination, other);
+    const admitted = await preflight(destination, other);
+    assert.equal(absent.error, 'operation_status_unavailable');
+    assert.equal(admitted.result, 'ok');
+
+    const first = original.request();
+    assert.equal((await status(original)).state, 'running');
+    assert.equal((await preflight(original)).error, 'operation_in_progress');
+    assert.deepEqual(await status(destination, other), absent);
+    assert.equal((await preflight(destination, other)).error, 'target_busy_or_unknown');
+    assert.equal((await destination.request(reinstall)).error, 'target_busy_or_unknown');
+
+    original.spawns[0].child.release('installer_completed');
+    const completed = await first;
+    assert.equal(completed.outcome, 'installer_completed');
+    assert.equal((await status(original)).operationId, completed.operationId);
+    const before = [...original.files];
+    assert.deepEqual(await status(destination, other), absent);
+    assert.deepEqual(await preflight(destination, other), admitted);
+    assert.deepEqual([...original.files], before);
+    assert.equal(destination.spawns.length, 0);
+
+    assert.equal((await destination.request({ ...reinstall, operationId: completed.operationId })).error, 'target_busy_or_unknown');
+    const second = destination.request(reinstall);
+    assert.equal(destination.spawns.length, 1);
+    destination.spawns[0].child.release('outcome_unknown');
     assert.equal((await second).error, 'outcome_unknown');
-    assert.equal((await preflight(other)).error, 'outcome_unknown');
-    assert.equal((await preflight()).error, 'target_busy_or_unknown');
-    options.otherRights = 0;
-    assert.equal((await preflight(other)).error, 'group_permission_unconfirmed');
-    assert.equal((await f.request(other)).error, 'permission_denied');
-    assert.equal(f.spawns.length, 2);
+    assert.equal((await status(destination, other)).state, 'unknown');
+    assert.equal((await preflight(destination, other)).error, 'outcome_unknown');
+    assert.deepEqual(await status(original), absent);
+    assert.equal((await preflight(original)).error, 'target_busy_or_unknown');
+    assert.equal((await original.request()).error, 'target_busy_or_unknown');
+    assert.equal(original.spawns.length, 1);
+});
+
+test('duplicate advisory omits hidden nodes without masking visible matches or allowing a duplicate push', async () => {
+    const hidden = { type: 'node', _id: 'node//hidden', name: 'host', meshid: 'mesh//hidden' };
+    const visible = { type: 'node', _id: 'node//visible', name: 'host', meshid: groupId };
+    const f = fixture({ nodes: [hidden] });
+    const empty = fixture();
+    for (const action of ['preflight', 'reachability']) {
+        const command = { pluginaction: 'remoteInstall.' + action };
+        assert.deepEqual(await f.request(command), await empty.request(command));
+        const expected = await fixture({ nodes: [visible] }).request(command);
+        assert.equal(expected.existing, true);
+        for (const nodes of [[hidden, visible], [visible, hidden]]) {
+            assert.deepEqual(await fixture({ nodes }).request(command), expected);
+        }
+    }
+    assert.equal(f.files.size, 0);
+
+    const operationId = 'c'.repeat(32);
+    const control = fixture({ scanError: true });
+    assert.deepEqual(await f.request({ operationId }), await control.request({ operationId }));
+    assert.deepEqual(structuredClone(f.audits), structuredClone(control.audits));
+    assert.equal(f.installers.length, 0);
+    assert.equal((await f.request({ operationId })).error, 'dup_check_failed');
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.status' })).outcome, 'dup_check_failed');
+});
+
+test('endpoint reuse and endpoint lock failures produce the same neutral result', async () => {
+    const operationId = 'c'.repeat(32);
+    const busy = fixture({ outcome: 'target_busy_or_unknown' });
+    const reused = fixture({ outcome: 'operation_already_seen' });
+    const expected = await busy.request({ operationId });
+    assert.equal(expected.error, 'target_busy_or_unknown');
+    assert.deepEqual(await reused.request({ operationId }), expected);
+    const status = { pluginaction: 'remoteInstall.status' };
+    assert.deepEqual(await reused.request(status), await busy.request(status));
+    assert.deepEqual(structuredClone(reused.audits), structuredClone(busy.audits));
 });
 
 test('preflight distinguishes missing history from corruption, ambiguous history and unreadable storage', async () => {
     const directory = path.join(path.parse(process.cwd()).root, 'fictional-fixture', 'remora-ri-operations');
     const operationFile = host => path.join(directory, require('node:crypto').createHash('sha256').update(host).digest('hex') + '.json');
     const canonical = operationFile('host.example.invalid'), alias = operationFile('host');
-    const saved = state => JSON.stringify({ state, operationId: 'e'.repeat(32), actor, groupId, mode: 'remove', outcome: state === 'completed' ? 'removed' : null });
+    const saved = (state, group = groupId) => JSON.stringify({ state, operationId: 'e'.repeat(32), actor, groupId: group, mode: 'remove', outcome: state === 'completed' ? 'removed' : null });
     for (const [options, error] of [
         [{}, undefined],
         [{ files: [[canonical, '{ broken']] }, 'operation_status_unavailable'],
         [{ files: [[canonical, saved('invalid')]] }, 'operation_status_unavailable'],
         [{ files: [[canonical, saved('completed')], [alias, saved('unknown')]] }, 'operation_status_unavailable'],
+        [{ files: [[canonical, saved('completed', 'mesh//hidden')], [alias, saved('unknown')]] }, 'outcome_unknown'],
+        [{ files: [[canonical, saved('unknown', 'mesh//hidden')], [alias, saved('completed', 'mesh//hidden')]] }, 'target_busy_or_unknown'],
         [{ files: [[canonical + '.lock', 'fixture']] }, 'target_busy_or_unknown'],
         [{ operationReadError: true }, 'operation_status_unavailable'],
         [{ scanError: true }, 'dup_check_failed'],

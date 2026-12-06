@@ -14,7 +14,7 @@ family.
 | Source repo folder | `RemoraHQ-Terminal-Bridge-Plugins` |
 | Deploy folder under Mesh | `meshcentral/plugins/remoraTerminalBridge` |
 
-## Terminal contract (Bridge 0.18.0)
+## Terminal contract (Bridge 0.18.1)
 
 The `open` action accepts `nodeId`, `shell` (`cmd`, `powershell`, `bash`,
 `zsh`) and the optional `context: "user"`. It returns a session identifier,
@@ -34,7 +34,7 @@ agent behavior are separate and unchanged; this does not close that route.
 Deployments need matching plugin and SPA versions. The `.setup` snapshot is not
 updated by edits to this checkout.
 
-## Remote Install 0.18.0
+## Remote Install 0.18.1
 
 Цели — Windows x64 с Windows PowerShell 5.1 и WinRM. Сервер — Windows
 (сохранённый DPAPI LocalMachine/Negotiate путь) либо Debian (Ruby WinRM,
@@ -216,15 +216,27 @@ Desktop. Успешный ответ содержит `preflightVersion: 1`, `re
 использовать `reachability`, `status` и `run`. Если проверку персональной привилегии или группы подтвердить нельзя,
 `preflight` возвращает соответственно `install_permission_unconfirmed` или
 `group_permission_unconfirmed`, без раскрытия данных других групп.
+`status`, `reachability`, `run` и `diagnostic` сохраняют код
+`permission_denied` и передают те же причины в необязательном поле
+`permissionReason`. `preflight` и `reachability` сообщают только о совпадениях
+с устройствами, доступными оператору. При новом Install сервер проверяет
+дубликаты по всем группам. Если безопасную установку подтвердить нельзя,
+он возвращает `dup_check_failed` без данных о скрытом совпадении.
 
-`remoteInstall.status {host, groupId}` — read-only статус последнего intent:
+`remoteInstall.status {host, groupId}` — read-only статус intent в выбранной группе:
 `running`, `completed`, `failed`, `unknown`, `outcome`, `mode`, `operationId`, optional `cleanup`.
+Отсутствующая запись и запись другой группы дают один ответ
+`operation_status_unavailable` без метаданных операции. Завершённая
+операция другой группы допускает Reinstall с новым `operationId`.
 После потери связи обновите статус; неизвестный результат
 блокирует новый run. Локальные `remora-ri-operations/` записи/lock сохраняются
 в datapath до разрешения; после перезапуска незавершённый `running` читается
-как `unknown`. На ПК защищённый SYSTEM/Administrators каталог
+как `unknown`. Серверные записи и блокировки доступны экземплярам Bridge
+с общей файловой системой datapath. На ПК защищённый SYSTEM/Administrators каталог
 `%ProgramData%\RemoraHQ-RemoteInstall` содержит общий atomic lock и receipts.
-Это также блокирует конкурирующие aliases/серверы. Не очищайте active lock по
+Этот lock блокирует параллельный lifecycle с разных aliases и серверов.
+Занятая цель или повтор `operationId` на ней возвращают
+`target_busy_or_unknown`. Не очищайте active lock по
 таймеру. Для ручного восстановления сначала остановите новые push, подтвердите
 отсутствие выполняющегося installer/uninstaller и фактическое состояние ПК,
 сверьте аудит/operationId, затем адресно разрешите соответствующие server record

@@ -187,7 +187,7 @@ var fs = require('fs');
 var path = require('path');
 
 var PLUGIN_SHORT_NAME = 'remoraTerminalBridge';
-var PLUGIN_VERSION = '0.18.0';
+var PLUGIN_VERSION = '0.18.1';
 var ALLOWED_SHELLS = ['cmd', 'powershell', 'bash', 'zsh'];
 // Only native User terminal contexts are issued by this plugin.
 var REMORA_PERMISSIONS_DOC_ID = 'remoraPermissions';
@@ -687,28 +687,26 @@ module.exports.remoraTerminalBridge = function (parent) {
         return false;
     }
 
-    // Scan ALL nodes (cross-group, NOT gated by the operator's visible groups —
-    // the duplicate may live in a group the operator cannot see, which is exactly
-    // the incident this guards) for an agent already registered for `target`.
-    // cb(err, match | null) where match = { node, visible, groupName }.
+    // Scan across groups for duplicates. Prefer an authorized match for the
+    // advisory; an inaccessible match can only block a new Install.
     function riFindExistingNode(user, target, cb) {
         var db = obj.meshServer && obj.meshServer.db;
         if (!db || typeof db.GetAllType !== 'function') return cb(new Error('db_unavailable'));
         db.GetAllType('node', function (err, nodes) {
             if (err || !Array.isArray(nodes)) return cb(err || new Error('db_scan_failed'));
+            var ws = obj.meshServer.webserver, domainId = user._id.split('/')[1] || '', hiddenMatch = false;
             for (var i = 0; i < nodes.length; i++) {
                 var n = nodes[i];
                 if (!n || n.type !== 'node') continue;
                 if (!riTargetMatchesNode(target, n)) continue;
-                var ws = obj.meshServer && obj.meshServer.webserver;
-                var visible = isSuperAdmin(user) ||
-                    (ws && typeof ws.GetMeshRights === 'function' && n.meshid && (ws.GetMeshRights(user, n.meshid) !== 0));
-                // Only expose the group name when the operator may already see it;
-                // never leak a foreign group's name.
-                var groupName = (visible && ws && ws.meshes && ws.meshes[n.meshid] && ws.meshes[n.meshid].name) || null;
-                return cb(null, { node: n, visible: !!visible, groupName: groupName });
+                var sameDomain = typeof n.meshid === 'string' && n.meshid.split('/')[1] === domainId;
+                var visible = sameDomain && (isSuperAdmin(user) ||
+                    (ws && typeof ws.GetMeshRights === 'function' && ws.GetMeshRights(user, n.meshid) !== 0));
+                if (!visible) { hiddenMatch = true; continue; }
+                var groupName = (ws && ws.meshes && ws.meshes[n.meshid] && ws.meshes[n.meshid].name) || null;
+                return cb(null, { visible: true, groupName: groupName });
             }
-            return cb(null, null);
+            return cb(null, hiddenMatch ? { visible: false } : null);
         });
     }
 
@@ -918,7 +916,7 @@ module.exports.remoraTerminalBridge = function (parent) {
         hasRemoteInstallPermission(user, function (allowed) {
             if (!allowed) {
                 dispatchRiAudit(user && user._id, { msg: 'Remote Install reachability denied', actor: user && user._id, status: 'denied' });
-                return replyError(session, command, 'permission_denied');
+                return replyError(session, command, 'permission_denied', { permissionReason: 'install_permission_unconfirmed' });
             }
             var host = String(command.host || '');
             var groupId = String(command.groupId || '');
@@ -926,7 +924,7 @@ module.exports.remoraTerminalBridge = function (parent) {
             if (!RI_GROUP_RE.test(groupId)) return replyError(session, command, 'invalid_group');
             if (!hasGroupInstallRight(user, groupId)) {
                 dispatchRiAudit(user && user._id, { msg: 'Remote Install reachability denied (no rights on group)', actor: user && user._id, host: host, group: groupId, status: 'denied' });
-                return replyError(session, command, 'permission_denied');
+                return replyError(session, command, 'permission_denied', { permissionReason: 'group_permission_unconfirmed' });
             }
             if (!riRateLimitOk(user && user._id, riReachTimes, RI_REACH_MAX)) {
                 dispatchRiAudit(user && user._id, { msg: 'Remote Install reachability rate-limited', actor: user && user._id, host: host, status: 'denied' });
@@ -945,14 +943,15 @@ module.exports.remoraTerminalBridge = function (parent) {
                 // already registered for this host before they spend a TOTP. A
                 // scan error here is non-fatal (the run path hard-blocks anyway).
                 riFindExistingNode(user, host, function (scanErr, match) {
+                    var existing = !!(!scanErr && match && match.visible);
                     riRecordCandidates(user, host, function (candidates) { reply(session, command, {
                         lifecycleVersion: 1,
                         resolvedHost: host,
                         pingChecked: process.platform !== 'linux',
                         reachable: ping, winrm: winrm,
-                        existing: !!(match && !scanErr),
-                        existingVisible: match ? match.visible : undefined,
-                        existingGroup: (match && match.groupName) || undefined,
+                        existing: existing,
+                        existingVisible: existing || undefined,
+                        existingGroup: existing ? match.groupName || undefined : undefined,
                         recordRemovalVersion: candidates ? 1 : undefined,
                         recordCandidates: candidates || undefined
                     }); });
@@ -968,11 +967,17 @@ module.exports.remoraTerminalBridge = function (parent) {
         var user = dbGet && dbGet.user;
         if (!user || typeof user._id !== 'string' || !user._id) return replyError(session, command, 'auth_required');
         hasRemoteInstallPermission(user, function (allowed) {
-            if (!allowed) { dispatchRiAudit(user._id, { msg: 'Remote Install diagnostic denied', actor: user._id, status: 'denied' }); return replyError(session, command, 'permission_denied'); }
+            if (!allowed) {
+                dispatchRiAudit(user._id, { msg: 'Remote Install diagnostic denied', actor: user._id, status: 'denied' });
+                return replyError(session, command, 'permission_denied', { permissionReason: 'install_permission_unconfirmed' });
+            }
             var host = String(command.host || ''), groupId = String(command.groupId || '');
             try { host = riResolveHost(host); } catch (error) { return replyError(session, command, error.message === 'invalid_host' ? 'invalid_host' : 'settings_unavailable'); }
             if (!RI_GROUP_RE.test(groupId)) return replyError(session, command, 'invalid_group');
-            if (!hasGroupInstallRight(user, groupId)) { dispatchRiAudit(user._id, { msg: 'Remote Install diagnostic denied', actor: user._id, status: 'denied' }); return replyError(session, command, 'permission_denied'); }
+            if (!hasGroupInstallRight(user, groupId)) {
+                dispatchRiAudit(user._id, { msg: 'Remote Install diagnostic denied', actor: user._id, status: 'denied' });
+                return replyError(session, command, 'permission_denied', { permissionReason: 'group_permission_unconfirmed' });
+            }
             if (!riRateLimitOk(user._id, riReachTimes, RI_REACH_MAX)) { dispatchRiAudit(user._id, { msg: 'Remote Install diagnostic rate-limited', actor: user._id, status: 'denied' }); return replyError(session, command, 'rate_limited'); }
             if (riDiagnosticActive >= 4) return replyError(session, command, 'too_many_operations');
             var meta = riReadCredMeta();
@@ -1079,10 +1084,11 @@ module.exports.remoraTerminalBridge = function (parent) {
                     if (record) candidates.push({ file: file, record: record });
                     if (riOperationLockExists(file)) locked = true;
                 });
-                var unresolved = candidates.find(function (candidate) { return candidate.record.state === 'running' || candidate.record.state === 'unknown'; });
-                if (unresolved) {
-                    if (candidates.length > 1) return replyError(session, command, 'operation_status_unavailable');
-                    if (unresolved.record.groupId !== groupId) return replyError(session, command, 'target_busy_or_unknown');
+                var unresolvedCandidates = candidates.filter(function (candidate) { return candidate.record.state === 'running' || candidate.record.state === 'unknown'; });
+                if (unresolvedCandidates.length) {
+                    if (unresolvedCandidates.some(function (candidate) { return candidate.record.groupId !== groupId; })) return replyError(session, command, 'target_busy_or_unknown');
+                    if (candidates.filter(function (candidate) { return candidate.record.groupId === groupId; }).length > 1) return replyError(session, command, 'operation_status_unavailable');
+                    var unresolved = unresolvedCandidates[0];
                     return replyError(session, command, unresolved.record.state === 'running' && riActive[unresolved.file] ? 'operation_in_progress' : 'outcome_unknown');
                 }
                 if (locked) return replyError(session, command, 'target_busy_or_unknown');
@@ -1090,7 +1096,7 @@ module.exports.remoraTerminalBridge = function (parent) {
 
             riFindExistingNode(user, host, function (err, match) {
                 if (err) return replyError(session, command, 'dup_check_failed');
-                reply(session, command, { preflightVersion: 1, resolvedHost: host, existing: !!match });
+                reply(session, command, { preflightVersion: 1, resolvedHost: host, existing: !!(match && match.visible) });
             });
         });
     }
@@ -1100,16 +1106,16 @@ module.exports.remoraTerminalBridge = function (parent) {
         if (!user || !user._id) return replyError(session, command, 'auth_required');
         hasRemoteInstallPermission(user, function (allowed) {
             var host = String(command.host || ''), groupId = String(command.groupId || '');
-            if (!allowed || !RI_GROUP_RE.test(groupId) || !hasGroupInstallRight(user, groupId)) return replyError(session, command, 'permission_denied');
+            if (!allowed) return replyError(session, command, 'permission_denied', { permissionReason: 'install_permission_unconfirmed' });
+            if (!RI_GROUP_RE.test(groupId) || !hasGroupInstallRight(user, groupId)) return replyError(session, command, 'permission_denied', { permissionReason: 'group_permission_unconfirmed' });
             try { host = riResolveHost(host); } catch (error) { return replyError(session, command, error.message === 'invalid_host' ? 'invalid_host' : 'settings_unavailable'); }
             if (!riRateLimitOk(user._id, riReachTimes, 90)) return replyError(session, command, 'rate_limited');
             try {
                 var files = riOperationFiles(host), candidates = [];
-                files.forEach(function (file) { var record = riReadOperation(file); if (record) candidates.push({ file: file, record: record }); });
+                files.forEach(function (file) { var record = riReadOperation(file); if (record && record.groupId === groupId) candidates.push({ file: file, record: record }); });
                 if (candidates.length > 1 && candidates.some(function (candidate) { return candidate.record.state === 'unknown' || candidate.record.state === 'running'; })) throw new Error('ambiguous_status');
-                if (!candidates.length) throw new Error('missing_status');
+                if (!candidates.length) return replyError(session, command, 'operation_status_unavailable');
                 var file = candidates[0].file, record = candidates[0].record;
-                if (record.groupId !== groupId) return replyError(session, command, 'permission_denied');
                 if (record.state === 'running' && !riActive[file]) record.state = 'unknown';
                 riRecordStatus(user, host, record, function (recordRemoval) {
                     reply(session, command, { host: record.host || host, state: record.state, outcome: record.outcome, mode: record.mode, operationId: record.operationId, cleanup: record.cleanup, recordRemoval: recordRemoval });
@@ -1125,7 +1131,7 @@ module.exports.remoraTerminalBridge = function (parent) {
             var actor = user && user._id;
             if (!allowed) {
                 dispatchRiAudit(actor, { msg: 'Remote Install push denied (missing canRemoteInstall)', actor: actor, status: 'denied' });
-                return replyError(session, command, 'permission_denied');
+                return replyError(session, command, 'permission_denied', { permissionReason: 'install_permission_unconfirmed' });
             }
             var host = String(command.host || '');
             var groupId = String(command.groupId || '');
@@ -1143,7 +1149,7 @@ module.exports.remoraTerminalBridge = function (parent) {
             // client-side only before RC-15.N).
             if (!hasGroupInstallRight(user, groupId)) {
                 dispatchRiAudit(actor, { msg: 'Remote Install push denied (no rights on group)', actor: actor, host: host, group: groupId, status: 'denied' });
-                return replyError(session, command, 'permission_denied');
+                return replyError(session, command, 'permission_denied', { permissionReason: 'group_permission_unconfirmed' });
             }
 
             if (!riRateLimitOk(actor)) {
@@ -1189,8 +1195,9 @@ module.exports.remoraTerminalBridge = function (parent) {
                 if (previous) {
                     if (previous.state === 'running' || previous.state === 'unknown') throw new Error('unresolved_operation');
                     if (previous.operationId === operationId) {
+                        if (previous.groupId !== groupId) throw new Error('unresolved_operation');
                         lockFiles.forEach(function (file) { fs.unlinkSync(file); }); lockFiles = [];
-                        if (previous.groupId !== groupId || previous.mode !== mode || previous.actor !== actor || (previous.recordSelection && previous.recordSelection.nodeId) !== (selection && selection.nodeId)) return replyError(session, command, 'invalid_input');
+                        if (previous.mode !== mode || previous.actor !== actor || (previous.recordSelection && previous.recordSelection.nodeId) !== (selection && selection.nodeId)) return replyError(session, command, 'invalid_input');
                         if (previous.state === 'failed') return replyError(session, command, previous.outcome);
                         return reply(session, command, { ok: true, host: host, group: groupId, operationId: operationId, mode: mode, outcome: previous.outcome, cleanup: previous.cleanup });
                     }
@@ -1227,12 +1234,12 @@ module.exports.remoraTerminalBridge = function (parent) {
             // risk a duplicate install.
             if (mode !== 'install') return proceedInstall();
             riFindExistingNode(user, host, function (scanErr, match) {
-                if (scanErr) {
+                if (scanErr || (match && !match.visible)) {
                     dispatchRiAudit(actor, { msg: 'Remote Install dup-check failed', actor: actor, host: host, group: groupId, status: 'error' });
                     return finish('dup_check_failed', true);
                 }
                 if (match) {
-                    dispatchRiAudit(actor, { msg: 'Remote Install push blocked (agent already present)', actor: actor, host: host, group: groupId, status: 'blocked', existingVisible: match.visible });
+                    dispatchRiAudit(actor, { msg: 'Remote Install push blocked (agent already present)', actor: actor, host: host, group: groupId, status: 'blocked', existingVisible: true });
                     return finish('agent_exists', true);
                 }
                 proceedInstall();
@@ -1248,7 +1255,8 @@ module.exports.remoraTerminalBridge = function (parent) {
                     var serverClean = riCleanup(localExe);
                     var m = res && /ri-result:([a-z_]+)/.exec(res.stdout || '');
                     var outcome = !err && res && res.code === 0 && m ? m[1] : 'outcome_unknown';
-                    var known = ['installer_completed', 'removed', 'agent_exists', 'agent_not_found', 'agent_binary_missing', 'agent_unverified', 'agent_ambiguous', 'admin_required', 'unsafe_target_state', 'target_busy_or_unknown', 'operation_already_seen', 'installer_missing', 'installer_unverified', 'removal_unconfirmed', 'install_failed'];
+                    if (outcome === 'operation_already_seen') outcome = 'target_busy_or_unknown';
+                    var known = ['installer_completed', 'removed', 'agent_exists', 'agent_not_found', 'agent_binary_missing', 'agent_unverified', 'agent_ambiguous', 'admin_required', 'unsafe_target_state', 'target_busy_or_unknown', 'installer_missing', 'installer_unverified', 'removal_unconfirmed', 'install_failed'];
                     if (known.indexOf(outcome) < 0) outcome = 'outcome_unknown';
                     var cleanup = serverClean && res && /^ri-cleanup:confirmed\r?$/m.test(res.stdout || '') && !/^ri-cleanup:unknown\r?$/m.test(res.stdout || '') ? 'confirmed' : 'unknown';
                     finish(outcome, outcome !== 'installer_completed' && outcome !== 'removed', cleanup);
