@@ -11,6 +11,9 @@ const actor = 'user//fixture', groupId = 'mesh//QUJD';
 // All external effects stay in memory; no subprocess, filesystem write, DB or network is used.
 function fixture(options = {}) {
     const audits = [], spawns = [], installers = [], removed = [], files = options.sharedFiles || new Map(options.files || []), scratchRemoved = [], killed = [];
+    const mtimes = options.mtimes || new Map();
+    const now = () => options.clock?.now ?? Date.now();
+    const fileTime = () => options.fileClock?.now ?? now();
     const secret = Buffer.from('synthetic password');
     let reads = 0;
     const user = { _id: actor, siteadmin: 0, domain: '' };
@@ -20,7 +23,7 @@ function fixture(options = {}) {
             if (file.endsWith('remora-remoteinstall-settings.json')) { if (files.has(file)) return files.get(file); if (options.settings) return JSON.stringify(options.settings); throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); }
             if (file.endsWith('lifecycle.ps1')) return fs.readFileSync(file, 'utf8');
             if (file.includes('remora-ri-operations')) {
-                if (options.operationReadError) throw Object.assign(new Error('Read unavailable'), { code: 'EACCES' });
+                if (options.operationReadError || (options.lockReadError && file.endsWith('.lock'))) throw Object.assign(new Error('Read unavailable'), { code: 'EACCES' });
                 if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' });
                 return files.get(file);
             }
@@ -28,17 +31,17 @@ function fixture(options = {}) {
         },
         writeFileSync(file, content, writeOptions) {
             if (file.endsWith('remora-remoteinstall.json') && options.encodingProbe) { files.set(file, content); return; }
-            if (file.includes('remora-remoteinstall-settings.json')) { if (writeOptions.flag === 'wx' && files.has(file)) throw new Error('Exists'); files.set(file, content); return; }
+            if (file.includes('remora-remoteinstall-settings.json')) { if (writeOptions.flag === 'wx' && files.has(file)) throw Object.assign(new Error('Exists'), { code: 'EEXIST' }); files.set(file, content); mtimes.set(file, fileTime()); return; }
             if (!file.includes('remora-ri-operations')) throw new Error('Unexpected credential write');
-            if (writeOptions.flag === 'wx' && files.has(file)) throw new Error('Exists'); files.set(file, content);
+            if (writeOptions.flag === 'wx' && files.has(file)) throw Object.assign(new Error('Exists'), { code: 'EEXIST' }); files.set(file, content); mtimes.set(file, fileTime());
         },
         readdirSync(directory) { return [...files.keys()].filter(file => path.dirname(file) === directory).map(file => path.basename(file)); },
-        lstatSync(file) { if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); return {}; },
+        lstatSync(file) { if (!files.has(file)) throw Object.assign(new Error('Not found'), { code: 'ENOENT' }); return { mtimeMs: mtimes.get(file) ?? fileTime(), isFile: () => true }; },
         mkdirSync() {}, createWriteStream() { return new EventEmitter(); },
         mkdtempSync(prefix) { return prefix + 'fixture'; }, chmodSync() {},
         rmSync(file) { if (options.scratchCleanupFailure) throw new Error('private cleanup failure'); scratchRemoved.push(file); },
-        unlinkSync(file) { if (options.unlinkFailure && file.endsWith('.exe')) throw new Error('fixture cleanup failure'); removed.push(file); files.delete(file); },
-        renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); },
+        unlinkSync(file) { if (options.unlinkFailure && file.endsWith('.exe')) throw new Error('fixture cleanup failure'); removed.push(file); files.delete(file); mtimes.delete(file); },
+        renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); if (mtimes.has(from)) mtimes.set(to, mtimes.get(from)); mtimes.delete(from); },
     };
     const fakeRequire = name => {
         if (name === 'fs') return fakeFs;
@@ -68,7 +71,7 @@ function fixture(options = {}) {
     };
     fakeRequire.resolve = () => { throw new Error('No authenticator is available in this fixture'); };
     const module = { exports: {} };
-    vm.runInNewContext(source, { module, require: fakeRequire, Buffer, process: { platform: options.linux ? 'linux' : 'win32', env: {}, kill(pid) { killed.push(pid); } }, __dirname: path.join(__dirname, '..'), setTimeout: (fn, ms) => { if (options.timeout && ms === 180000) { queueMicrotask(fn); return null; } return setTimeout(fn, ms); }, clearTimeout, console: { log() {} } });
+    vm.runInNewContext(source, { module, require: fakeRequire, Buffer, Date: class extends Date { static now() { return now(); } }, process: { platform: options.linux ? 'linux' : 'win32', env: {}, kill(pid) { killed.push(pid); } }, __dirname: path.join(__dirname, '..'), setTimeout: (fn, ms) => { if (options.timeout && ms === 180000) { queueMicrotask(fn); return null; } return setTimeout(fn, ms); }, clearTimeout, console: { log() {} } });
     const flags = options.flags ?? { canRemoteInstall: true };
     const meshServer = {
         multiServer: options.cluster ? {} : null,
@@ -584,6 +587,96 @@ test('legacy unknown aliases remain blocked and old completed records remain rec
     const admin = { _id: actor, siteadmin: 0xFFFFFFFF };
     assert.equal((await completed.request({ pluginaction: 'remoteInstall.setSettings', defaultDomain: 'other.invalid' }, admin)).defaultDomain, 'other.invalid');
     assert.equal((await completed.request({ host: 'host' })).host, 'host.other.invalid');
+});
+
+test('stale server intents and orphan sidecars stop blocking admission and DNS changes', async () => {
+    const directory = path.join(path.parse(process.cwd()).root, 'fictional-fixture', 'remora-ri-operations');
+    const operationFile = host => path.join(directory, require('node:crypto').createHash('sha256').update(host).digest('hex') + '.json');
+    const canonical = operationFile('host.example.invalid'), alias = operationFile('host'), orphan = operationFile('other.example.invalid') + '.lock', completed = operationFile('done.example.invalid');
+    const operationId = 'e'.repeat(32);
+    const old = { operationId, actor, groupId, mode: 'remove', outcome: null, state: 'running' };
+    const files = [[canonical, JSON.stringify(old)], [canonical + '.lock', operationId], [alias + '.lock', operationId], [orphan, 'a'.repeat(32)], [completed, JSON.stringify({ ...old, state: 'completed', outcome: 'removed' })]];
+    const clock = { now: Date.now() }, hour = 3600000, mtimes = new Map(files.map(([file]) => [file, clock.now - hour]));
+    const f = fixture({ files, clock, mtimes });
+    const admin = { _id: actor, siteadmin: 0xFFFFFFFF };
+    const changeDns = () => f.request({ pluginaction: 'remoteInstall.setSettings', defaultDomain: 'example.invalid' }, admin);
+    const preflight = host => f.request({ pluginaction: 'remoteInstall.preflight', host });
+    assert.equal((await preflight('host')).error, 'legacy_target_unresolved');
+    assert.equal((await changeDns()).error, 'settings_busy');
+    clock.now++;
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.status' })).error, 'operation_status_unavailable');
+    assert.equal((await preflight('host')).preflightVersion, 1);
+    assert.ok(f.files.has(canonical), 'read-only requests leave stale storage intact');
+    assert.equal((await changeDns()).defaultDomain, 'example.invalid');
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.status', host: 'done' })).outcome, 'removed');
+    for (const [file] of files) assert.equal(f.files.has(file), file === completed);
+    assert.equal((await f.request({ host: 'other' })).ok, true);
+    assert.equal(f.spawns.length, 1);
+});
+
+test('the newest linked lock protects aged history and the short alias until it expires', async () => {
+    const directory = path.join(path.parse(process.cwd()).root, 'fictional-fixture', 'remora-ri-operations');
+    const operationFile = host => path.join(directory, require('node:crypto').createHash('sha256').update(host).digest('hex') + '.json');
+    const host = 'host.example.invalid', canonical = operationFile(host), alias = operationFile('host') + '.lock';
+    const operationId = 'c'.repeat(32), freshLockTime = Date.now(), hour = 3600000;
+    const clock = { now: freshLockTime - 1000 }, fileClock = { ...clock };
+    const saved = JSON.stringify({ host, operationId, actor, groupId, mode: 'remove', outcome: 'outcome_unknown', state: 'unknown' });
+    const files = [[canonical, saved], [alias, operationId]];
+    const f = fixture({ files, clock, fileClock, mtimes: new Map([[canonical, clock.now - hour - 1], [alias, freshLockTime]]) });
+    const admin = { _id: actor, siteadmin: 0xFFFFFFFF };
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.status' })).operationId, operationId);
+    assert.equal((await f.request({ pluginaction: 'remoteInstall.setSettings', defaultDomain: 'other.invalid' }, admin)).error, 'settings_busy');
+    fileClock.now = freshLockTime + hour;
+    clock.now = fileClock.now + hour;
+    assert.equal((await f.request({ host: 'host.other.invalid' })).error, 'target_busy_or_unknown');
+    assert.equal(f.files.get(canonical), saved);
+    assert.equal(f.files.get(alias), operationId);
+    fileClock.now++;
+    assert.equal((await f.request()).ok, true);
+    assert.equal(f.files.has(alias), false);
+    assert.notEqual((await f.request({ pluginaction: 'remoteInstall.status' })).operationId, operationId);
+});
+
+test('DNS changes preserve unexpected, unreadable and malformed operation locks', async () => {
+    const directory = path.join(path.parse(process.cwd()).root, 'fictional-fixture', 'remora-ri-operations');
+    const clock = { now: Date.now() }, admin = { _id: actor, siteadmin: 0xFFFFFFFF };
+    const hostLock = require('node:crypto').createHash('sha256').update('host.example.invalid').digest('hex') + '.json.lock';
+    for (const [name, owner, options, expected] of [
+        ['unexpected.lock', 'a'.repeat(32), {}, 'settings_busy'],
+        [hostLock, 'a'.repeat(32), { lockReadError: true }, 'settings_unavailable'],
+        [hostLock, 'unrecognized', {}, 'settings_busy'],
+        [hostLock, '', {}, 'settings_busy'],
+    ]) {
+        const file = path.join(directory, name);
+        const f = fixture({ ...options, clock, files: [[file, owner]], mtimes: new Map([[file, clock.now - 3600001]]) });
+        assert.equal((await f.request({ pluginaction: 'remoteInstall.setSettings', defaultDomain: 'other.invalid' }, admin)).error, expected);
+        if (name === hostLock) assert.equal((await f.request()).error, 'target_busy_or_unknown');
+        assert.equal(f.files.get(file), owner);
+    }
+});
+
+test('a late callback after shared-datapath expiry cannot replace the next operation or release its locks', async (t) => {
+    const clock = { now: Date.now() }, mtimes = new Map(), sharedFiles = new Map();
+    const first = fixture({ hold: true, clock, mtimes, sharedFiles });
+    const second = fixture({ hold: true, clock, mtimes, sharedFiles });
+    t.after(() => [...first.spawns, ...second.spawns].forEach(({ child }) => child.release('outcome_unknown')));
+    const preflight = { pluginaction: 'remoteInstall.preflight' };
+    const status = { pluginaction: 'remoteInstall.status' };
+    const operationId = 'a'.repeat(32);
+    const oldResult = first.request({ operationId });
+    clock.now += 3600001;
+    assert.equal((await first.request(preflight)).error, 'operation_in_progress');
+    assert.equal((await first.request({ ...preflight, host: 'host.other.invalid' })).error, 'target_busy_or_unknown');
+    assert.equal((await second.request(preflight)).preflightVersion, 1);
+    const newResult = second.request({ operationId });
+    assert.equal(second.spawns.length, 1);
+    first.spawns[0].child.release('installer_completed');
+    assert.equal((await oldResult).error, 'outcome_unknown');
+    assert.equal((await second.request(status)).state, 'running');
+    assert.equal((await second.request(preflight)).error, 'operation_in_progress');
+    assert.equal((await first.request({ host: 'host' })).error, 'target_busy_or_unknown');
+    second.spawns[0].child.release('installer_completed');
+    assert.equal((await newResult).operationId, operationId);
 });
 
 

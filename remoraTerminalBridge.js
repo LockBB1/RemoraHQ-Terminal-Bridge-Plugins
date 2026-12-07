@@ -187,7 +187,7 @@ var fs = require('fs');
 var path = require('path');
 
 var PLUGIN_SHORT_NAME = 'remoraTerminalBridge';
-var PLUGIN_VERSION = '0.18.1';
+var PLUGIN_VERSION = '0.18.2';
 var ALLOWED_SHELLS = ['cmd', 'powershell', 'bash', 'zsh'];
 // Only native User terminal contexts are issued by this plugin.
 var REMORA_PERMISSIONS_DOC_ID = 'remoraPermissions';
@@ -223,6 +223,8 @@ var RI_BLOB_RE = /^[A-Za-z0-9+/=]{1,8192}$/;
 // (default domain → `mesh//<seg>`); seg is url-safe base64 (+/ as @ $).
 var RI_GROUP_RE = /^mesh\/[A-Za-z0-9.\-]*\/[A-Za-z0-9@$_\-]{1,128}$/;
 var RI_INSTALL_AGENTID = 4; // MeshService64.exe — signed Windows x86-64 service.
+var RI_OPERATION_ID_RE = /^[a-f0-9]{32}$/;
+var RI_OPERATION_TTL_MS = 60 * 60 * 1000;
 var PERMISSION_REMOTE_INSTALL = 'canRemoteInstall';
 // N.1 (#12) — gates the operator "disconnect another user's session" action.
 var PERMISSION_MANAGE_SESSIONS = 'canManageDeviceSessions';
@@ -394,6 +396,13 @@ module.exports.remoraTerminalBridge = function (parent) {
         return path.join(obj.meshServer.datapath, 'remora-remoteinstall-settings.json');
     }
 
+    function riWithSettingsLock(action) {
+        var lock = riSettingsPath() + '.lock';
+        fs.writeFileSync(lock, '', { flag: 'wx', mode: 0o600 });
+        try { return action(lock); }
+        finally { try { fs.unlinkSync(lock); } catch (_) {} }
+    }
+
     function riValidDomain(value) {
         return typeof value === 'string' && (value === '' || (value.length <= 253 && !/^[\d.]+$/.test(value) && value.split('.').every(function (label) { return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label); })));
     }
@@ -420,26 +429,19 @@ module.exports.remoraTerminalBridge = function (parent) {
         var user = dbGet && dbGet.user;
         if (!isSuperAdmin(user)) return replyError(session, command, 'forbidden');
         if (!riValidDomain(command.defaultDomain)) return replyError(session, command, 'invalid_domain');
-        var file, locked = false;
         try {
-            file = riSettingsPath();
-            fs.writeFileSync(file + '.lock', '', { flag: 'wx', mode: 0o600 }); locked = true;
-            var defaultDomain = command.defaultDomain.toLowerCase();
-            if (riReadSettings().defaultDomain !== defaultDomain) {
-                var directory = path.join(obj.meshServer.datapath, 'remora-ri-operations'), entries;
-                try { entries = fs.readdirSync(directory); } catch (error) { if (error.code !== 'ENOENT') throw error; entries = []; }
-                if (entries.some(function (entry) {
-                    if (entry.endsWith('.lock')) return true;
-                    if (!/^[a-f0-9]{64}\.json$/.test(entry)) return false;
-                    var record = JSON.parse(fs.readFileSync(path.join(directory, entry), 'utf8'));
-                    return !record || ['completed', 'failed'].indexOf(record.state) < 0;
-                })) return replyError(session, command, 'settings_busy');
-                riWriteOperation(file, { defaultDomain: defaultDomain });
-            }
-            dispatchRiAudit(user._id, { msg: 'Remote Install default DNS domain updated', actor: user._id, status: 'success' });
-            reply(session, command, { defaultDomain: defaultDomain });
-        } catch (_) { replyError(session, command, 'settings_unavailable'); }
-        finally { if (locked) { try { fs.unlinkSync(file + '.lock'); } catch (_) {} } }
+            riWithSettingsLock(function (lock) {
+                var defaultDomain = command.defaultDomain.toLowerCase();
+                if (riReadSettings().defaultDomain !== defaultDomain) {
+                    var operations = riReadOperationStates(riOperationFilesInDirectory(true), false, riExpiryClock(lock));
+                    riClearExpiredOperations(operations);
+                    if (operations.some(function (entry) { return entry.locked || riUnresolved(entry.record); })) return replyError(session, command, 'settings_busy');
+                    riWriteOperation(riSettingsPath(), { defaultDomain: defaultDomain });
+                }
+                dispatchRiAudit(user._id, { msg: 'Remote Install default DNS domain updated', actor: user._id, status: 'success' });
+                reply(session, command, { defaultDomain: defaultDomain });
+            });
+        } catch (error) { replyError(session, command, error.message === 'settings_busy' ? 'settings_busy' : 'settings_unavailable'); }
     }
 
     // PowerShell -EncodedCommand wants base64 of UTF-16LE.
@@ -1011,8 +1013,9 @@ module.exports.remoraTerminalBridge = function (parent) {
     }
 
     var riActive = Object.create(null);
+    function riOperationDirectory() { return path.join(obj.meshServer.datapath, 'remora-ri-operations'); }
     function riOperationPath(host, createDirectory) {
-        var directory = path.join(obj.meshServer.datapath, 'remora-ri-operations');
+        var directory = riOperationDirectory();
         if (createDirectory) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         return path.join(directory, crypto.createHash('sha256').update(host.toLowerCase().replace(/\.$/, '')).digest('hex') + '.json');
     }
@@ -1036,28 +1039,82 @@ module.exports.remoraTerminalBridge = function (parent) {
         catch (error) { if (error.code === 'ENOENT') return null; throw error; }
         if (!record || ['running', 'unknown', 'completed', 'failed'].indexOf(record.state) < 0 ||
             typeof record.groupId !== 'string' || !RI_GROUP_RE.test(record.groupId) ||
-            typeof record.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(record.operationId) ||
+            typeof record.operationId !== 'string' || !RI_OPERATION_ID_RE.test(record.operationId) ||
             ['install', 'reinstall', 'remove'].indexOf(record.mode) < 0 ||
             (record.state === 'completed' && record.outcome !== 'installer_completed' && record.outcome !== 'removed') ||
             (record.state === 'failed' && (typeof record.outcome !== 'string' || !/^[a-z_]+$/.test(record.outcome)))) throw new Error('invalid_operation_status');
         return record;
     }
 
-    function riLegacyTargetUnresolved(host) {
-        if (host.indexOf('.') >= 0 || /^\d+$/.test(host) || riReadSettings().defaultDomain) return false;
-        var directory = path.dirname(riOperationPath(host)), entries;
+    function riOperationFilesInDirectory(checkUnexpectedLocks) {
+        var directory = riOperationDirectory(), entries;
         try { entries = fs.readdirSync(directory); }
-        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-        return entries.some(function (entry) {
-            if (!/^[a-f0-9]{64}\.json$/.test(entry)) return false;
-            var record = riReadOperation(path.join(directory, entry));
-            return record && !record.host && (record.state === 'running' || record.state === 'unknown');
+        catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+        if (checkUnexpectedLocks && entries.some(function (entry) { return entry.endsWith('.lock') && !/^[a-f0-9]{64}\.json\.lock$/.test(entry); })) throw new Error('settings_busy');
+        return Array.from(new Set(entries.filter(function (entry) { return /^[a-f0-9]{64}\.json(?:\.lock)?$/.test(entry); }).map(function (entry) {
+            return path.join(directory, entry.replace(/\.lock$/, ''));
+        })));
+    }
+
+    function riOperationStat(file) {
+        try {
+            var stat = fs.lstatSync(file);
+            if (!stat.isFile()) throw new Error('invalid_operation_status');
+            return stat;
+        } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    }
+
+    function riUnresolved(record) { return record && (record.state === 'running' || record.state === 'unknown'); }
+    function riLocallyRunning(file, record) { return riActive[file] && riActive[file] === record.claimId; }
+    function riExpiryClock(settingsLock) {
+        // Compare file times against a new file on the same datapath before deleting anything.
+        var stat = riOperationStat(settingsLock);
+        return stat && Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : NaN;
+    }
+
+    function riReadOperationStates(files, includeRelated, now = Date.now()) {
+        var active = new Set(Object.values(riActive));
+        function old(stat) { return stat && Number.isFinite(now) && Number.isFinite(stat.mtimeMs) && stat.mtimeMs > 0 && now - stat.mtimeMs > RI_OPERATION_TTL_MS; }
+        function read(file) {
+            var record = riReadOperation(file), lock = riOperationStat(file + '.lock'), owner;
+            if (lock) {
+                try { owner = fs.readFileSync(file + '.lock', 'utf8'); }
+                catch (error) { if (error.code !== 'ENOENT') throw error; lock = null; }
+            }
+            var recordOld = !!(riUnresolved(record) && !riLocallyRunning(file, record) && old(riOperationStat(file)));
+            var lockOld = !!(lock && RI_OPERATION_ID_RE.test(owner) && !active.has(owner) && old(lock));
+            return { file: file, record: record, locked: !!lock, owner: owner, recordOld: recordOld, lockOld: lockOld };
+        }
+        var entries = files.map(read), related = entries;
+        // A short-name lock can belong to a record under a different full name.
+        if (includeRelated && entries.some(function (entry) { return entry.recordOld || entry.lockOld; })) {
+            related = entries.concat(riOperationFilesInDirectory().filter(function (file) { return files.indexOf(file) < 0; }).map(read));
+        }
+        var freshOwners = new Set();
+        related.forEach(function (entry) {
+            if (riUnresolved(entry.record) && !entry.recordOld) freshOwners.add(entry.record.claimId || entry.record.operationId);
+            if (entry.locked && !entry.lockOld && entry.owner) freshOwners.add(entry.owner);
+        });
+        return entries.map(function (entry) {
+            var expiredRecord = entry.recordOld && (!entry.locked || entry.lockOld) && !freshOwners.has(entry.record.claimId || entry.record.operationId);
+            var expiredLock = entry.lockOld && (!riUnresolved(entry.record) || entry.recordOld) && !freshOwners.has(entry.owner);
+            return { file: entry.file, record: expiredRecord ? null : entry.record, locked: entry.locked && !expiredLock, expiredRecord: expiredRecord, expiredLock: expiredLock };
         });
     }
 
-    function riOperationLockExists(file) {
-        try { fs.lstatSync(file + '.lock'); return true; }
-        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    // Call only under the settings mutex shared by admission and completion.
+    function riClearExpiredOperations(entries) {
+        entries.forEach(function (entry) {
+            if (entry.expiredRecord) fs.unlinkSync(entry.file);
+            if (entry.expiredLock) fs.unlinkSync(entry.file + '.lock');
+        });
+    }
+
+    function riLegacyTargetUnresolved(host, settingsClock) {
+        if (host.indexOf('.') >= 0 || /^\d+$/.test(host) || riReadSettings().defaultDomain) return false;
+        var operations = riReadOperationStates(riOperationFilesInDirectory(), false, settingsClock);
+        if (settingsClock !== undefined) riClearExpiredOperations(operations);
+        return operations.some(function (entry) { return riUnresolved(entry.record) && !entry.record.host; });
     }
 
     function handleRiPreflight(command, dbGet, session) {
@@ -1078,20 +1135,16 @@ module.exports.remoraTerminalBridge = function (parent) {
             // Advisory only. Run repeats authorization and acquires the target locks before recording intent.
             try {
                 if (riLegacyTargetUnresolved(host)) return replyError(session, command, 'legacy_target_unresolved');
-                var files = riOperationFiles(host), candidates = [], locked = false;
-                files.forEach(function (file) {
-                    var record = riReadOperation(file);
-                    if (record) candidates.push({ file: file, record: record });
-                    if (riOperationLockExists(file)) locked = true;
-                });
-                var unresolvedCandidates = candidates.filter(function (candidate) { return candidate.record.state === 'running' || candidate.record.state === 'unknown'; });
+                var operations = riReadOperationStates(riOperationFiles(host), true);
+                var candidates = operations.filter(function (entry) { return entry.record; });
+                var unresolvedCandidates = candidates.filter(function (candidate) { return riUnresolved(candidate.record); });
                 if (unresolvedCandidates.length) {
                     if (unresolvedCandidates.some(function (candidate) { return candidate.record.groupId !== groupId; })) return replyError(session, command, 'target_busy_or_unknown');
                     if (candidates.filter(function (candidate) { return candidate.record.groupId === groupId; }).length > 1) return replyError(session, command, 'operation_status_unavailable');
                     var unresolved = unresolvedCandidates[0];
-                    return replyError(session, command, unresolved.record.state === 'running' && riActive[unresolved.file] ? 'operation_in_progress' : 'outcome_unknown');
+                    return replyError(session, command, unresolved.record.state === 'running' && riLocallyRunning(unresolved.file, unresolved.record) ? 'operation_in_progress' : 'outcome_unknown');
                 }
-                if (locked) return replyError(session, command, 'target_busy_or_unknown');
+                if (operations.some(function (entry) { return entry.locked; })) return replyError(session, command, 'target_busy_or_unknown');
             } catch (_) { return replyError(session, command, 'operation_status_unavailable'); }
 
             riFindExistingNode(user, host, function (err, match) {
@@ -1111,12 +1164,11 @@ module.exports.remoraTerminalBridge = function (parent) {
             try { host = riResolveHost(host); } catch (error) { return replyError(session, command, error.message === 'invalid_host' ? 'invalid_host' : 'settings_unavailable'); }
             if (!riRateLimitOk(user._id, riReachTimes, 90)) return replyError(session, command, 'rate_limited');
             try {
-                var files = riOperationFiles(host), candidates = [];
-                files.forEach(function (file) { var record = riReadOperation(file); if (record && record.groupId === groupId) candidates.push({ file: file, record: record }); });
-                if (candidates.length > 1 && candidates.some(function (candidate) { return candidate.record.state === 'unknown' || candidate.record.state === 'running'; })) throw new Error('ambiguous_status');
+                var candidates = riReadOperationStates(riOperationFiles(host), true).filter(function (entry) { return entry.record && entry.record.groupId === groupId; });
+                if (candidates.length > 1 && candidates.some(function (candidate) { return riUnresolved(candidate.record); })) throw new Error('ambiguous_status');
                 if (!candidates.length) return replyError(session, command, 'operation_status_unavailable');
                 var file = candidates[0].file, record = candidates[0].record;
-                if (record.state === 'running' && !riActive[file]) record.state = 'unknown';
+                if (record.state === 'running' && !riLocallyRunning(file, record)) record.state = 'unknown';
                 riRecordStatus(user, host, record, function (recordRemoval) {
                     reply(session, command, { host: record.host || host, state: record.state, outcome: record.outcome, mode: record.mode, operationId: record.operationId, cleanup: record.cleanup, recordRemoval: recordRemoval });
                 });
@@ -1175,25 +1227,26 @@ module.exports.remoraTerminalBridge = function (parent) {
             }
             start();
             function start() {
-            var operationId = command.operationId == null ? crypto.randomBytes(16).toString('hex') : command.operationId, operationFile, record, lockFiles = [], settingsLock, settingsLocked = false;
-            if (typeof operationId !== 'string' || !/^[a-f0-9]{32}$/.test(operationId)) return replyError(session, command, 'invalid_input');
+            var operationId = command.operationId == null ? crypto.randomBytes(16).toString('hex') : command.operationId;
+            if (typeof operationId !== 'string' || !RI_OPERATION_ID_RE.test(operationId)) return replyError(session, command, 'invalid_input');
+            var claimId = crypto.randomBytes(16).toString('hex'), operationFile, record, lockFiles = [], settingsLock, settingsLocked = false;
             try {
                 settingsLock = riSettingsPath() + '.lock';
                 fs.writeFileSync(settingsLock, '', { flag: 'wx', mode: 0o600 }); settingsLocked = true;
                 if (riResolveHost(command.host) !== host) throw new Error('target_changed');
-                if (riLegacyTargetUnresolved(host)) return replyError(session, command, 'legacy_target_unresolved');
+                var settingsClock = riExpiryClock(settingsLock);
+                if (riLegacyTargetUnresolved(host, settingsClock)) return replyError(session, command, 'legacy_target_unresolved');
                 var operationFiles = riOperationFiles(host, true);
                 operationFile = operationFiles[0];
+                var operations = riReadOperationStates(operationFiles, true, settingsClock);
+                riClearExpiredOperations(operations);
+                if (operations.some(function (entry) { return entry.locked || riUnresolved(entry.record); })) throw new Error('unresolved_operation');
                 // The short-name sidecar also covers unresolved records created before DNS settings.
                 operationFiles.forEach(function (file) {
-                    fs.writeFileSync(file + '.lock', operationId, { flag: 'wx', mode: 0o600 }); lockFiles.push(file + '.lock');
-                    if (file === operationFile) return;
-                    var legacy = riReadOperation(file);
-                    if (legacy && (legacy.state === 'running' || legacy.state === 'unknown')) throw new Error('legacy_unknown');
+                    fs.writeFileSync(file + '.lock', claimId, { flag: 'wx', mode: 0o600 }); lockFiles.push(file + '.lock');
                 });
-                var previous = riReadOperation(operationFile);
+                var previous = operations[0].record;
                 if (previous) {
-                    if (previous.state === 'running' || previous.state === 'unknown') throw new Error('unresolved_operation');
                     if (previous.operationId === operationId) {
                         if (previous.groupId !== groupId) throw new Error('unresolved_operation');
                         lockFiles.forEach(function (file) { fs.unlinkSync(file); }); lockFiles = [];
@@ -1202,26 +1255,52 @@ module.exports.remoraTerminalBridge = function (parent) {
                         return reply(session, command, { ok: true, host: host, group: groupId, operationId: operationId, mode: mode, outcome: previous.outcome, cleanup: previous.cleanup });
                     }
                 }
-                record = { host: host, operationId: operationId, actor: actor, groupId: groupId, mode: mode, state: 'running', outcome: null };
+                record = { host: host, operationId: operationId, claimId: claimId, actor: actor, groupId: groupId, mode: mode, state: 'running', outcome: null };
                 if (selection) record.recordSelection = selection;
                 riWriteOperation(operationFile, record);
-                riActive[operationFile] = true;
+                riActive[operationFile] = claimId;
             } catch (_) {
                 lockFiles.forEach(function (file) { try { fs.unlinkSync(file); } catch (_) {} });
                 return replyError(session, command, 'target_busy_or_unknown');
             } finally { if (settingsLocked) { try { fs.unlinkSync(settingsLock); } catch (_) {} } }
 
+            // A peer may have retired this intent during asynchronous work. Admission,
+            // process launch and completion all check the same claim under the mutex.
+            function withIntent(action, lost) {
+                var retries = 50;
+                function attempt() {
+                    if (!riLocallyRunning(operationFile, record)) return;
+                    var acquired = false;
+                    try {
+                        riWithSettingsLock(function () {
+                            acquired = true;
+                            var current = riReadOperation(operationFile);
+                            if (!current || current.claimId !== claimId || !lockFiles.every(function (file) { return fs.readFileSync(file, 'utf8') === claimId; })) throw new Error('lost_operation');
+                            action();
+                        });
+                    } catch (error) {
+                        if (!acquired && error.code === 'EEXIST' && retries-- > 0) setTimeout(attempt, 100);
+                        else lost();
+                    }
+                }
+                attempt();
+            }
+
             function finish(outcome, error, cleanup) {
-                if (!riActive[operationFile]) return;
-                delete riActive[operationFile];
-                record.state = outcome === 'outcome_unknown' ? 'unknown' : (error ? 'failed' : 'completed');
-                record.outcome = outcome;
-                if (cleanup) record.cleanup = cleanup;
-                try {
+                withIntent(function () {
+                    record.state = outcome === 'outcome_unknown' ? 'unknown' : (error ? 'failed' : 'completed');
+                    record.outcome = outcome;
+                    if (cleanup) record.cleanup = cleanup;
                     riWriteOperation(operationFile, record);
                     if (record.state !== 'unknown') lockFiles.forEach(function (file) { fs.unlinkSync(file); });
-                } catch (_) { record.state = 'unknown'; error = true; outcome = 'outcome_unknown'; }
-                dispatchRiAudit(actor, { msg: 'Remote Install ' + mode + ': ' + outcome, actor: actor, host: host, group: groupId, operationId: operationId, mode: mode, cleanup: record.cleanup, status: record.state === 'unknown' ? 'unknown' : (error ? 'error' : 'success') });
+                    report(outcome, error);
+                }, function () { report('outcome_unknown', true); });
+            }
+
+            function report(outcome, error) {
+                if (!riLocallyRunning(operationFile, record)) return;
+                delete riActive[operationFile];
+                dispatchRiAudit(actor, { msg: 'Remote Install ' + mode + ': ' + outcome, actor: actor, host: host, group: groupId, operationId: operationId, mode: mode, cleanup: record.cleanup, status: outcome === 'outcome_unknown' ? 'unknown' : (error ? 'error' : 'success') });
                 if (error) return replyError(session, command, outcome, { operationId: operationId });
                 reply(session, command, { ok: true, host: host, group: groupId, operationId: operationId, mode: mode, outcome: outcome, cleanup: record.cleanup });
             }
@@ -1261,9 +1340,11 @@ module.exports.remoraTerminalBridge = function (parent) {
                     var cleanup = serverClean && res && /^ri-cleanup:confirmed\r?$/m.test(res.stdout || '') && !/^ri-cleanup:unknown\r?$/m.test(res.stdout || '') ? 'confirmed' : 'unknown';
                     finish(outcome, outcome !== 'installer_completed' && outcome !== 'removed', cleanup);
                 }
-                if (process.platform === 'linux') return riLinuxRun(meta, host, mode, localExe, operationId, complete, installerSha256);
-                try { runPowerShell(riRunScript(), JSON.stringify({ blob: meta.blob, username: meta.username, host: host, localExe: localExe, mode: mode, operationId: operationId, installerSha256: installerSha256, script: fs.readFileSync(path.join(__dirname, 'remote-install', 'lifecycle.ps1'), 'utf8') }), complete, 180000); }
-                catch (_) { complete(new Error('transport_unavailable')); }
+                withIntent(function () {
+                    if (process.platform === 'linux') return riLinuxRun(meta, host, mode, localExe, operationId, complete, installerSha256);
+                    try { runPowerShell(riRunScript(), JSON.stringify({ blob: meta.blob, username: meta.username, host: host, localExe: localExe, mode: mode, operationId: operationId, installerSha256: installerSha256, script: fs.readFileSync(path.join(__dirname, 'remote-install', 'lifecycle.ps1'), 'utf8') }), complete, 180000); }
+                    catch (_) { complete(new Error('transport_unavailable')); }
+                }, function () { riCleanup(localExe); report('outcome_unknown', true); });
             }
             riGenerateInstaller(groupId, installFlags, generated);
             } // proceedInstall

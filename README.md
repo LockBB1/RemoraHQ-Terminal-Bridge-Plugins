@@ -14,7 +14,7 @@ family.
 | Source repo folder | `RemoraHQ-Terminal-Bridge-Plugins` |
 | Deploy folder under Mesh | `meshcentral/plugins/remoraTerminalBridge` |
 
-## Terminal contract (Bridge 0.18.1)
+## Terminal contract (Bridge 0.18.2)
 
 The `open` action accepts `nodeId`, `shell` (`cmd`, `powershell`, `bash`,
 `zsh`) and the optional `context: "user"`. It returns a session identifier,
@@ -34,7 +34,7 @@ agent behavior are separate and unchanged; this does not close that route.
 Deployments need matching plugin and SPA versions. The `.setup` snapshot is not
 updated by edits to this checkout.
 
-## Remote Install 0.18.1
+## Remote Install 0.18.2
 
 Цели — Windows x64 с Windows PowerShell 5.1 и WinRM. Сервер — Windows
 (сохранённый DPAPI LocalMachine/Negotiate путь) либо Debian (Ruby WinRM,
@@ -61,13 +61,15 @@ Check/probe, account Test, run, status, duplicate/record lookup; FQDN и IPv4
 Предварительная проверка возвращает `resolvedHost`: SPA показывает полный Target и закрепляет его
 для операции и её status/record-delete, даже если настройка позже изменится.
 
-Смена домена блокируется при любой running/unknown операции, sidecar lock или
-нечитаемом состоянии; settings mutex сериализует сохранение и начало run.
+Смена домена блокируется, пока есть активная или непросроченная running/unknown
+операция, непросроченный sidecar lock либо нечитаемое состояние. Settings mutex
+сериализует смену домена, допуск, запуск и сохранение результата run.
 Canonical и короткий alias используют общие locks; одинаковые короткие имена
 разных доменов могут консервативно блокировать друг друга. Legacy short-key
-status остаётся читаемым. При старой unresolved записи без сохранённого host
-и пустом домене короткие run блокируются: используйте явный FQDN и проверьте статус.
-Операционные записи и блокировки не мигрируются и не удаляются автоматически.
+status остаётся читаемым до истечения срока. При непросроченной unresolved записи
+без сохранённого host и пустом домене короткие run блокируются: используйте явный
+FQDN и проверьте статус.
+Операционные записи и блокировки между узлами автоматически не мигрируются.
 
 SPA больше не требует повторного ввода hostname: выбранное действие и основной
 целевой ввод задают intent. Wire `confirmedHost` по-прежнему передаётся для
@@ -225,19 +227,28 @@ Desktop. Успешный ответ содержит `preflightVersion: 1`, `re
 
 `remoteInstall.status {host, groupId}` — read-only статус intent в выбранной группе:
 `running`, `completed`, `failed`, `unknown`, `outcome`, `mode`, `operationId`, optional `cleanup`.
-Отсутствующая запись и запись другой группы дают один ответ
+Отсутствующая, просроченная и принадлежащая другой группе запись дают один ответ
 `operation_status_unavailable` без метаданных операции. Завершённая
 операция другой группы допускает Reinstall с новым `operationId`.
-После потери связи обновите статус; неизвестный результат
-блокирует новый run. Локальные `remora-ri-operations/` записи/lock сохраняются
-в datapath до разрешения; после перезапуска незавершённый `running` читается
-как `unknown`. Серверные записи и блокировки доступны экземплярам Bridge
-с общей файловой системой datapath. На ПК защищённый SYSTEM/Administrators каталог
+После потери связи обновите статус. Незавершённая серверная операция блокирует
+run, пока её обрабатывает текущий процесс или с последнего изменения записи и
+связанных блокировок прошло не более 60 минут. После перезапуска непросроченный
+`running` читается как `unknown`. `status` и `preflight` только проверяют срок.
+При следующей смене DNS-домена или допуске к запуску Bridge удаляет просроченные
+записи и sidecar locks из `remora-ri-operations/`, включая осиротевшие locks с
+корректным идентификатором владельца. Повреждённые или нечитаемые блокировки
+требуют проверки. Результаты `completed` и `failed` сохраняются. Истечение срока снимает серверную
+блокировку при неизвестном результате. Проверяйте фактическое состояние цели
+по аудиту и на ПК.
+
+Серверные записи и блокировки общие для экземпляров Bridge 0.18.2 с общей файловой
+системой datapath. При отдельных datapath у каждого экземпляра своя история и
+блокировки. На ПК защищённый SYSTEM/Administrators каталог
 `%ProgramData%\RemoraHQ-RemoteInstall` содержит общий atomic lock и receipts.
 Этот lock блокирует параллельный lifecycle с разных aliases и серверов.
 Занятая цель или повтор `operationId` на ней возвращают
-`target_busy_or_unknown`. Не очищайте active lock по
-таймеру. Для ручного восстановления сначала остановите новые push, подтвердите
+`target_busy_or_unknown`. На `active` действует отдельная защита Windows-цели.
+Для ручного восстановления сначала остановите новые push, подтвердите
 отсутствие выполняющегося installer/uninstaller и фактическое состояние ПК,
 сверьте аудит/operationId, затем адресно разрешите соответствующие server record
 и `.lock` и target `active`. Receipts оставляйте до окончания согласованного
