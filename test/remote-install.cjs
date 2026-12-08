@@ -387,7 +387,13 @@ test('a different group sees no operation history and can reinstall only after t
     const completed = await first;
     assert.equal(completed.outcome, 'installer_completed');
     assert.equal((await status(original)).operationId, completed.operationId);
+    const exact = { operationId: completed.operationId };
+    const exactStatus = await status(original, exact);
+    assert.equal(exactStatus.operationId, completed.operationId);
+    assert.equal(exactStatus.state, 'completed');
     const before = [...original.files];
+    assert.deepEqual(await status(original, { operationId: 'aa'.repeat(16) }), absent);
+    assert.deepEqual(await status(destination, { ...other, ...exact }), absent);
     assert.deepEqual(await status(destination, other), absent);
     assert.deepEqual(await preflight(destination, other), admitted);
     assert.deepEqual([...original.files], before);
@@ -399,6 +405,7 @@ test('a different group sees no operation history and can reinstall only after t
     destination.spawns[0].child.release('outcome_unknown');
     assert.equal((await second).error, 'outcome_unknown');
     assert.equal((await status(destination, other)).state, 'unknown');
+    assert.deepEqual(await status(destination, { ...other, ...exact }), absent);
     assert.equal((await preflight(destination, other)).error, 'outcome_unknown');
     assert.deepEqual(await status(original), absent);
     assert.equal((await preflight(original)).error, 'target_busy_or_unknown');

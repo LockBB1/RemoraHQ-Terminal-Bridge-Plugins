@@ -1158,14 +1158,17 @@ module.exports.remoraTerminalBridge = function (parent) {
         var user = dbGet && dbGet.user;
         if (!user || !user._id) return replyError(session, command, 'auth_required');
         hasRemoteInstallPermission(user, function (allowed) {
-            var host = String(command.host || ''), groupId = String(command.groupId || '');
+            var host = String(command.host || ''), groupId = String(command.groupId || ''), operationId = command.operationId;
             if (!allowed) return replyError(session, command, 'permission_denied', { permissionReason: 'install_permission_unconfirmed' });
             if (!RI_GROUP_RE.test(groupId) || !hasGroupInstallRight(user, groupId)) return replyError(session, command, 'permission_denied', { permissionReason: 'group_permission_unconfirmed' });
             try { host = riResolveHost(host); } catch (error) { return replyError(session, command, error.message === 'invalid_host' ? 'invalid_host' : 'settings_unavailable'); }
             if (!riRateLimitOk(user._id, riReachTimes, 90)) return replyError(session, command, 'rate_limited');
             try {
-                var candidates = riReadOperationStates(riOperationFiles(host), true).filter(function (entry) { return entry.record && entry.record.groupId === groupId; });
-                if (candidates.length > 1 && candidates.some(function (candidate) { return riUnresolved(candidate.record); })) throw new Error('ambiguous_status');
+                if (operationId !== undefined && (typeof operationId !== 'string' || !RI_OPERATION_ID_RE.test(operationId))) return replyError(session, command, 'invalid_input');
+                var candidates = riReadOperationStates(riOperationFiles(host), true).filter(function (entry) {
+                    return entry.record && entry.record.groupId === groupId && (operationId === undefined || entry.record.operationId === operationId);
+                });
+                if (candidates.length > 1 && (operationId !== undefined || candidates.some(function (candidate) { return riUnresolved(candidate.record); }))) throw new Error('ambiguous_status');
                 if (!candidates.length) return replyError(session, command, 'operation_status_unavailable');
                 var file = candidates[0].file, record = candidates[0].record;
                 if (record.state === 'running' && !riLocallyRunning(file, record)) record.state = 'unknown';

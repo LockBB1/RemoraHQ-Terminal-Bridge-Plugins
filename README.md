@@ -225,8 +225,10 @@ Desktop. Успешный ответ содержит `preflightVersion: 1`, `re
 дубликаты по всем группам. Если безопасную установку подтвердить нельзя,
 он возвращает `dup_check_failed` без данных о скрытом совпадении.
 
-`remoteInstall.status {host, groupId}` — read-only статус intent в выбранной группе:
+`remoteInstall.status {host, groupId, operationId?}` — read-only статус intent в выбранной группе:
 `running`, `completed`, `failed`, `unknown`, `outcome`, `mode`, `operationId`, optional `cleanup`.
+Укажите `operationId` из исходного `run`, чтобы проверить именно эту операцию. Если
+запись цели уже заменена следующей операцией, Bridge не возвращает её взамен искомой.
 Отсутствующая, просроченная и принадлежащая другой группе запись дают один ответ
 `operation_status_unavailable` без метаданных операции. Завершённая
 операция другой группы допускает Reinstall с новым `operationId`.
